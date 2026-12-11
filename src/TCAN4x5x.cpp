@@ -135,11 +135,17 @@ uint32_t TCAN4x5x::readCachedReg(CacheIndex idx, uint16_t regAddr) {
     return AHB_READ_32(regAddr);
 }
 
+bool TCAN4x5x::isRxFIFOAllocated(TCAN4x5x_MCAN_FIFO_Enum fifo) {
+    uint32_t cfg = (fifo == RXFIFO1)
+                       ? readCachedReg(CACHE_RXF1C, REG_MCAN_RXF1C)
+                       : readCachedReg(CACHE_RXF0C, REG_MCAN_RXF0C);
+    return ((cfg >> 16) & 0x7F) > 0;
+}
 
 // ---------------------------------------------------------------------------
 // Pre-begin() Configuration Setters (User customization)
 // ---------------------------------------------------------------------------
-void TCAN4x5x::setNominalBitRate(uint16_t prescaler, uint8_t tqBefore, uint8_t tqAfter) {
+void TCAN4x5x::setNominalBitRate(uint16_t prescaler, uint16_t tqBefore, uint8_t tqAfter) {
     _nomTiming.NominalBitRatePrescaler = prescaler;
     _nomTiming.NominalTqBeforeSamplePoint = tqBefore;
     _nomTiming.NominalTqAfterSamplePoint = tqAfter;
@@ -261,6 +267,48 @@ bool TCAN4x5x::setRxFIFOOverwrite(TCAN4x5x_MCAN_FIFO_Enum fifo, bool overwrite) 
     return true;
 }
 
+bool TCAN4x5x::setTxQueueMode(bool enable) {
+    _txQueueMode = enable;
+
+    if (_spiInitialized) {
+        if (!MCAN_EnableProtectedRegisters())
+            return false;
+
+        uint32_t val = AHB_READ_32(REG_MCAN_TXBC);
+        if (enable)
+            val |= REG_BITS_MCAN_TXBC_TFQM;
+        else
+            val &= ~REG_BITS_MCAN_TXBC_TFQM;
+
+        AHB_WRITE_32(REG_MCAN_TXBC, val);
+        _mcanCache[CACHE_TXBC] = val;
+
+        bool ok = true;
+        if (_verifyConfigWrites) {
+            ok = (AHB_READ_32(REG_MCAN_TXBC) == val);
+        }
+        ok &= MCAN_DisableProtectedRegisters();
+        return ok;
+    }
+    return true;
+}
+
+bool TCAN4x5x::setCANFDMode(bool enableFD, bool enableBRS) {
+    if (_spiInitialized) {
+        MCAN_ReadCCCRRegister(&_cccrConfig);
+    }
+    _cccrConfig.FDOE = enableFD ? 1 : 0;
+    _cccrConfig.BRSE = (enableFD && enableBRS) ? 1 : 0;
+
+    if (_spiInitialized) {
+        if (!MCAN_EnableProtectedRegisters())
+            return false;
+        bool ok = MCAN_ConfigureCCCRRegister(&_cccrConfig);
+        ok &= MCAN_DisableProtectedRegisters();
+        return ok;
+    }
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 // The Library Begin Function & HardwareCAN / High-Level API
@@ -537,7 +585,21 @@ bool TCAN4x5x::read(TCAN_RX_Packet &pkt, TCAN4x5x_MCAN_FIFO_Enum fifo) {
  * @param isExtended @c true to force 29-bit extended ID (auto-enabled if @c id > 0x7FF)
  * @return @c true if queued for transmission, @c false on invalid arguments or full TX FIFO
  */
-bool TCAN4x5x::send(uint32_t id, const uint8_t *data, uint8_t len, bool isFD, bool brs, bool isExtended) {
+bool TCAN4x5x::send(uint32_t id, const uint8_t *data, uint8_t len, bool isFD, bool brs, bool isExtended, bool isRTR) {
+    if (isRTR) {
+        if (len > 8) {
+            return false;
+        }
+        TCAN4x5x_MCAN_TX_Header header = {0};
+        header.XTD = (isExtended || (id > 0x7FF)) ? 1 : 0;
+        header.ID  = header.XTD ? (id & 0x1FFFFFFFUL) : (id & 0x7FFUL);
+        header.RTR = 1;
+        header.DLC = len;
+        header.FDF = 0; // CAN-FD frames do not support RTR
+        header.BRS = 0;
+        return MCAN_TransmitFIFO(&header, nullptr);
+    }
+
     if (len > 0 && data == nullptr) {
         return false;
     }
@@ -684,48 +746,59 @@ void TCAN4x5x::attachInterruptPin(uint8_t mcuPin, void (*isr)(void)) {
 // ---------------------------------------------------------------------------
 // High Priority Message Filter List Generator
 // ---------------------------------------------------------------------------
-void TCAN4x5x::setPriorityCANIDList(uint16_t idList[], uint8_t listSize, bool intLine) {
-    
-    // 1. Map the High Priority Message (HPM) interrupt
+bool TCAN4x5x::setPriorityCANIDList(const uint16_t *idList, uint8_t listSize, bool intLine) {
+    if (listSize == 0) {
+        return true;
+    }
+    if (idList == nullptr || !isRxFIFOAllocated(RXFIFO0)) {
+        return false;
+    }
+
+    uint32_t sidfc = readCachedReg(CACHE_SIDFC, REG_MCAN_SIDFC);
+    uint8_t maxFilters = (uint8_t)((sidfc & 0x00FF0000) >> 16);
+    if (listSize > maxFilters) {
+        return false;
+    }
+
+    if (!MCAN_EnableProtectedRegisters()) {
+        return false;
+    }
+
+    bool ok = true;
+    for (uint8_t i = 0; i < listSize; i++) {
+        TCAN4x5x_MCAN_SID_Filter filter = {0};
+        filter.SFT = TCAN4x5x_SID_SFT_CLASSIC;
+        filter.SFEC = TCAN4x5x_SID_SFEC_PRIORITYSTORERX0;
+        filter.SFID1 = idList[i] & 0x7FF;
+        filter.SFID2 = 0x7FF;
+
+        if (!MCAN_WriteSIDFilter(i, &filter)) {
+            ok = false;
+            break;
+        }
+    }
+
+    ok &= MCAN_DisableProtectedRegisters();
+    if (!ok) {
+        return false;
+    }
+
+    // Map, enable, and route High Priority Message (HPM) interrupt
     uint32_t ils = AHB_READ_32(REG_MCAN_ILS);
     if (intLine == INT_1) {
-        ils |= (1UL << 8);  // SET bit 8 to route HPM to m_can_int1 (GPIO1)
+        ils |= (1UL << 8);
     } else {
-        ils &= ~(1UL << 8); // CLEAR bit 8 to route HPM to m_can_int0 (GPO2)
+        ils &= ~(1UL << 8);
     }
     AHB_WRITE_32(REG_MCAN_ILS, ils);
 
-    // 2. Enable the High Priority Message (HPM) interrupt
     uint32_t ie = AHB_READ_32(REG_MCAN_IE);
-    ie |= (1UL << 8); // Set bit 8 (HPME) to enable the HPM interrupt
-    AHB_WRITE_32(REG_MCAN_IE, ie);
+    AHB_WRITE_32(REG_MCAN_IE, ie | (1UL << 8));
 
-    // 3. Enable the physical Interrupt Line
     uint32_t ile = AHB_READ_32(REG_MCAN_ILE);
-    if (intLine == INT_1) {
-        ile |= (1UL << 1); // Enable EINT1
-    } else {
-        ile |= (1UL << 0); // Enable EINT0
-    }
-    AHB_WRITE_32(REG_MCAN_ILE, ile);
+    AHB_WRITE_32(REG_MCAN_ILE, ile | (intLine == INT_1 ? (1UL << 1) : (1UL << 0)));
 
-    // 4. Unlock protected registers to allow writing to the MRAM filter list
-    MCAN_EnableProtectedRegisters();
-
-    // 5. Iterate through the array and write each CAN ID to the MRAM filter list
-    for (uint8_t i = 0; i < listSize; i++) {
-        TCAN4x5x_MCAN_SID_Filter filter = {0};
-        
-        filter.SFT = TCAN4x5x_SID_SFT_CLASSIC;
-        filter.SFEC = TCAN4x5x_SID_SFEC_PRIORITYSTORERX0; 
-        filter.SFID1 = idList[i]; 
-        filter.SFID2 = 0x7FF;     
-
-        MCAN_WriteSIDFilter(i, &filter);
-    }
-
-    // 6. Lock protected registers to resume normal operation
-    MCAN_DisableProtectedRegisters();
+    return true;
 }
 
 
@@ -734,35 +807,53 @@ void TCAN4x5x::setPriorityCANIDList(uint16_t idList[], uint8_t listSize, bool in
 // ---------------------------------------------------------------------------
 
 TCAN_RX_Packet TCAN4x5x::handleReceiveISR(void) {
-    TCAN_RX_Packet packet; // Automatically initializes valid to false
+    TCAN_RX_Packet packet;
     TCAN4x5x_MCAN_Interrupts mcan_ir = {0};
-    
-    MCAN_ReadInterrupts(&mcan_ir); 
+
+    MCAN_ReadInterrupts(&mcan_ir);
 
     if (mcan_ir.RF0N) {
-        MCAN_ClearInterrupts(&mcan_ir);
-        
-        // Read the FIFO directly into the struct's header and data arrays
-        packet.length = MCAN_ReadNextFIFO(RXFIFO0, &packet.header, packet.data);
-        packet.valid = true; 
+        TCAN4x5x_MCAN_Interrupts clearFlags = {0};
+        clearFlags.RF0N = 1;
+        MCAN_ClearInterrupts(&clearFlags);
+
+        if (available(RXFIFO0) > 0) {
+            packet.length = MCAN_ReadNextFIFO(RXFIFO0, &packet.header, packet.data);
+            packet.valid = true;
+        }
     }
-    
+
     return packet;
 }
 
 TCAN_RX_Packet TCAN4x5x::handleGPOISR(void) {
     TCAN_RX_Packet packet;
     TCAN4x5x_MCAN_Interrupts mcan_ir = {0};
-    
-    MCAN_ReadInterrupts(&mcan_ir); 
 
-    // Trigger on High Priority Message (HPM) or standard FIFO0 match
+    MCAN_ReadInterrupts(&mcan_ir);
+
     if (mcan_ir.HPM || mcan_ir.RF0N) {
-        MCAN_ClearInterrupts(&mcan_ir);
-        packet.length = MCAN_ReadNextFIFO(RXFIFO0, &packet.header, packet.data);
-        packet.valid = true;
+        TCAN4x5x_MCAN_FIFO_Enum targetFifo = RXFIFO0;
+        if (mcan_ir.HPM) {
+            // HPMS.MSI[7:6]: 2 = RX FIFO 0, 3 = RX FIFO 1
+            uint8_t msi = (uint8_t)((AHB_READ_32(REG_MCAN_HPMS) >> 6) & 0x03);
+            if (msi == 3 && available(RXFIFO1) > 0) {
+                targetFifo = RXFIFO1;
+            }
+        }
+
+        TCAN4x5x_MCAN_Interrupts clearFlags = {0};
+        if (mcan_ir.HPM) clearFlags.HPM = 1;
+        if (mcan_ir.RF0N && targetFifo == RXFIFO0) clearFlags.RF0N = 1;
+        if (mcan_ir.RF1N && targetFifo == RXFIFO1) clearFlags.RF1N = 1;
+        MCAN_ClearInterrupts(&clearFlags);
+
+        if (available(targetFifo) > 0) {
+            packet.length = MCAN_ReadNextFIFO(targetFifo, &packet.header, packet.data);
+            packet.valid = true;
+        }
     }
-    
+
     return packet;
 }
     
@@ -1427,7 +1518,9 @@ bool TCAN4x5x::MRAM_Configure(TCAN4x5x_MRAM_Config *MRAMConfig){
     if (MRAMValue > 0)
     {
         registerValue = ((uint32_t)(MRAMValue) << 24) | ((uint32_t)startAddress);
-        registerValue |= REG_BITS_MCAN_TXBC_TFQM;               // Sets TFQM to 1 (Queue mode), and sets all registers to be generic non-dedicated buffers.
+        if (_txQueueMode) {
+            registerValue |= REG_BITS_MCAN_TXBC_TFQM;           // 1 = TX Queue (ID priority), 0 = TX FIFO (strict send order)
+        }
     }
     startAddress += (((uint32_t)MCAN_TXRXESC_DataByteValue((uint8_t)MRAMConfig->TxBufferElementSize) + 8) * (uint16_t)MRAMValue);
     AHB_WRITE_32(REG_MCAN_TXBC, registerValue);
@@ -1476,18 +1569,22 @@ bool TCAN4x5x::MRAM_Configure(TCAN4x5x_MRAM_Config *MRAMConfig){
  * Write 0s to every address in MRAM. Useful for initializing the MRAM to known values during initial configuration so that accidental ECC errors do not happen
  */
 void TCAN4x5x::MRAM_Clear(void){
-    uint16_t curAddr;
-    const uint16_t endAddr = REG_MRAM + MRAM_SIZE;
+    uint16_t curAddr = REG_MRAM;
+    uint16_t remainingWords = MRAM_SIZE / 4;
 
-    // Need to write 0's to the entire MRAM
-    curAddr = REG_MRAM;
+    while (remainingWords > 0) {
+        uint16_t chunk = (remainingWords >= 256) ? 256 : remainingWords;
+        uint8_t wordsField = (chunk == 256) ? 0 : (uint8_t)chunk; // 0 encodes 256 words in TCAN4x5x SPI burst protocol
 
-    while (curAddr < endAddr)
-    {
-        AHB_WRITE_32(curAddr, 0);
-        curAddr += 4;
+        AHB_WRITE_BURST_START(curAddr, wordsField);
+        for (uint16_t i = 0; i < chunk; i++) {
+            AHB_WRITE_BURST_WRITE(0);
+        }
+        AHB_WRITE_BURST_END();
+
+        curAddr += (chunk * 4);
+        remainingWords -= chunk;
     }
-
 }
 
 
@@ -1572,9 +1669,11 @@ uint8_t TCAN4x5x::MCAN_ReadNextFIFO(TCAN4x5x_MCAN_FIFO_Enum FIFODefine, TCAN4x5x
 
     // Get the actual data
     // If the data payload size of the header is smaller than the maximum we can store, then update the new element size to read only what we need to (prevents accidental overflow reading)
-    if (MCAN_DLCtoBytes(header->DLC) < elementSize )
+    if (header->RTR)
+        elementSize = 0;
+    else if (MCAN_DLCtoBytes(header->DLC) < elementSize )
         elementSize = MCAN_DLCtoBytes(header->DLC); // Returns the number of data bytes
-
+    
     // Start a burst read for the number of data bytes we require at the data payload area of the MRAM
     // The equation below ensures that we will always read the correct number of words since the divide truncates any remainders, and we need a ceil()-like function
     if (elementSize > 0) {
@@ -1665,7 +1764,9 @@ uint8_t TCAN4x5x::MCAN_ReadRXBuffer(uint8_t bufIndex, TCAN4x5x_MCAN_RX_Header *h
 
     // Get the actual data
     // If the data payload size of the header is smaller than the maximum we can store, then update the new element size to read only what we need to (prevents accidental overflow reading)
-    if (MCAN_DLCtoBytes(header->DLC) < elementSize )
+    if (header->RTR)
+        elementSize = 0;
+    else if (MCAN_DLCtoBytes(header->DLC) < elementSize )
         elementSize = MCAN_DLCtoBytes(header->DLC); // Returns the number of data bytes
 
     // Start a burst read for the number of data bytes we require at the data payload area of the MRAM
@@ -1738,7 +1839,7 @@ uint32_t TCAN4x5x::MCAN_WriteTXBuffer(uint8_t bufIndex, TCAN4x5x_MCAN_TX_Header 
     startAddress += ((uint32_t)elementSize * bufIndex);
 
     // Now we need to actually check how much data we are writing (because we don't need to fill a 64-byte FIFO if we are sending an 8 byte can packet)
-    uint8_t dataBytes = MCAN_DLCtoBytes(header->DLC & 0x0F);
+    uint8_t dataBytes = header->RTR ? 0 : MCAN_DLCtoBytes(header->DLC & 0x0F);
     elementSize = (dataBytes + 8) >> 2; // Convert it to words for easier reading by dividing by 4, and only look at data payload
     if (dataBytes % 4) { // If we don't have a whole word worth of data... We need to round up to the nearest word (by default it truncates). Can be done by simply adding another word.
         elementSize += 1;
@@ -2014,59 +2115,40 @@ bool TCAN4x5x::MCAN_ReadXIDFilter(uint8_t filterIndex, TCAN4x5x_MCAN_XID_Filter 
  */
 bool TCAN4x5x::MCAN_AddBlacklistID(uint16_t id, uint8_t filterIndex) {
     TCAN4x5x_MCAN_SID_Filter filter = {0};
-    
-    // Set to Classic Filter (SFT = 2), Reject Match (SFEC = 3)
     filter.word = (2UL << 30) | (3UL << 27) | ((uint32_t)(id & 0x7FF) << 16) | 0x7FF;
-    
-    MCAN_EnableProtectedRegisters();
+
+    if (!MCAN_EnableProtectedRegisters()) {
+        return false;
+    }
     bool result = MCAN_WriteSIDFilter(filterIndex, &filter);
-    MCAN_DisableProtectedRegisters();
-    
+    result &= MCAN_DisableProtectedRegisters();
     return result;
 }
 
-/**
- * @brief Whitelist a single 11-bit CAN ID into the specified RX FIFO
- *
- * Pair with @c setWhitelistMode(true) so all non-matching IDs are rejected in hardware.
- *
- * @param id The 11-bit standard CAN ID to accept
- * @param filterIndex The MRAM SID filter index to write (0 to SIDNumElements - 1)
- * @param fifo Target RX FIFO (@c RXFIFO0 or @c RXFIFO1, defaults to @c RXFIFO0)
- * @return @c true if successful, @c false otherwise
- */
 bool TCAN4x5x::MCAN_AddWhitelistID(uint16_t id, uint8_t filterIndex, TCAN4x5x_MCAN_FIFO_Enum fifo) {
+    if (!isRxFIFOAllocated(fifo)) {
+        return false;
+    }
+
     TCAN4x5x_MCAN_SID_Filter filter = {0};
     filter.SFT   = TCAN4x5x_SID_SFT_DUALID;
     filter.SFEC  = (fifo == RXFIFO1) ? TCAN4x5x_SID_SFEC_STORERX1 : TCAN4x5x_SID_SFEC_STORERX0;
     filter.SFID1 = id & 0x7FF;
     filter.SFID2 = id & 0x7FF;
 
-    if (!MCAN_EnableProtectedRegisters())
+    if (!MCAN_EnableProtectedRegisters()) {
         return false;
+    }
     bool result = MCAN_WriteSIDFilter(filterIndex, &filter);
-    MCAN_DisableProtectedRegisters();
-
+    result &= MCAN_DisableProtectedRegisters();
     return result;
 }
 
-/**
- * @brief Pack an array of 11-bit CAN IDs into Dual-ID whitelist filter slots (2 IDs per slot)
- *
- * Requires at least @c startSlot + (listSize + 1) / 2 elements allocated in @c SIDNumElements.
- * Pair with @c setWhitelistMode(true) so all non-matching IDs are dropped in hardware.
- *
- * @param *idList Pointer to an array of 11-bit standard CAN IDs to accept
- * @param listSize Number of IDs in @c idList
- * @param startSlot First MRAM SID filter index to use (e.g., set to @c NUM_PRIORITY if priority IDs occupy slots 0..N-1)
- * @param fifo Target RX FIFO (@c RXFIFO0 or @c RXFIFO1, defaults to @c RXFIFO0)
- * @return @c true if all filter slots were written successfully, @c false otherwise
- */
 bool TCAN4x5x::MCAN_SetWhitelist(const uint16_t *idList, size_t listSize, uint8_t startSlot, TCAN4x5x_MCAN_FIFO_Enum fifo) {
     if (listSize == 0) {
         return true;
     }
-    if (idList == nullptr) {
+    if (idList == nullptr || !isRxFIFOAllocated(fifo)) {
         return false;
     }
     if (!MCAN_EnableProtectedRegisters()) {
@@ -2088,50 +2170,39 @@ bool TCAN4x5x::MCAN_SetWhitelist(const uint16_t *idList, size_t listSize, uint8_
         }
     }
 
-    MCAN_DisableProtectedRegisters();
+    ok &= MCAN_DisableProtectedRegisters();
     return ok;
 }
 
-/**
- * @brief Route a specific CAN ID exclusively to GPIO1 / INT1 (RX FIFO 1)
- * 
- * Configures the hardware to store this ID in RX FIFO 1 and automatically maps 
- * the RX FIFO 1 New Message interrupt (RF1N) to the physical GPIO1 (MCAN_INT1) pin.
- *
- * @param id The 11-bit standard CAN ID to route
- * @param filterIndex The MRAM filter array index to store this rule in (0 to 127)
- * @return true if successful, false otherwise
- */
 bool TCAN4x5x::MCAN_RoutePriorityID(uint16_t id, uint8_t filterIndex) {
+    if (!isRxFIFOAllocated(RXFIFO1)) {
+        return false;
+    }
+
     TCAN4x5x_MCAN_SID_Filter filter = {0};
-    
-    // Set to Classic Filter (SFT = 2), Store in RX FIFO 1 (SFEC = 2)
     filter.word = (2UL << 30) | (2UL << 27) | ((uint32_t)(id & 0x7FF) << 16) | 0x7FF;
-    
-    MCAN_EnableProtectedRegisters();
+
+    if (!MCAN_EnableProtectedRegisters()) {
+        return false;
+    }
     bool result = MCAN_WriteSIDFilter(filterIndex, &filter);
-    
+
     if (result) {
-        // Enable RX FIFO 1 New Message Interrupt (RF1NE - Bit 4)
         uint32_t ie = AHB_READ_32(REG_MCAN_IE);
         AHB_WRITE_32(REG_MCAN_IE, ie | (1UL << 4));
-        
-        // Route RX FIFO 1 Interrupts to INT1 (Bit 4 in ILS register)
+
         uint32_t ils = AHB_READ_32(REG_MCAN_ILS);
         AHB_WRITE_32(REG_MCAN_ILS, ils | (1UL << 4));
-        
-        // Enable physical hardware line EINT1 (Bit 1 in ILE register)
+
         uint32_t ile = AHB_READ_32(REG_MCAN_ILE);
         AHB_WRITE_32(REG_MCAN_ILE, ile | (1UL << 1));
     }
-    
-    MCAN_DisableProtectedRegisters();
-    
-    // Ensure the physical multiplexer connects MCAN_INT1 to the GPIO1 pin
+
+    result &= MCAN_DisableProtectedRegisters();
+
     if (result) {
         setGPIO1Interrupt();
     }
-    
     return result;
 }
 

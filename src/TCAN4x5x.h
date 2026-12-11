@@ -59,7 +59,7 @@
 #include "TCAN4x5x_Reg.h"
 #include "TCAN4x5x_Data_Structs.h"
 
-#define TCAN4x5x_VERSION "1.2.0"
+#define TCAN4x5x_VERSION "1.2.1"
 
 // Safe cross-platform fallback for ESP32's IRAM_ATTR
 #ifndef IRAM_ATTR
@@ -96,7 +96,7 @@ public:
     ~TCAN4x5x() override;
 
     // Pre-begin() & Runtime Configuration Methods
-    void setNominalBitRate(uint16_t prescaler, uint8_t tqBefore, uint8_t tqAfter);
+    void setNominalBitRate(uint16_t prescaler, uint16_t tqBefore, uint8_t tqAfter);
     void setDataBitRate(uint16_t prescaler, uint8_t tqBefore, uint8_t tqAfter);
     void setMRAMConfig(TCAN4x5x_MRAM_Config *config);
     void setDeviceConfig(TCAN4x5x_DEV_CONFIG *config);
@@ -107,6 +107,8 @@ public:
     void setResetPin(uint8_t rstPin);
     bool setWhitelistMode(bool enable);
     bool setRxFIFOOverwrite(TCAN4x5x_MCAN_FIFO_Enum fifo, bool overwrite);
+    bool setTxQueueMode(bool enable);
+    bool setCANFDMode(bool enableFD, bool enableBRS = false);
 
     bool begin(SPIClass *spiPort = &SPI, SPISettings spiSettings = SPI_DEFAULT_SETTINGS);
     bool begin(CanBitRate const can_bitrate) override;
@@ -116,7 +118,7 @@ public:
     size_t available(TCAN4x5x_MCAN_FIFO_Enum fifo);
     arduino::CanMsg read() override;
     bool read(TCAN_RX_Packet &pkt, TCAN4x5x_MCAN_FIFO_Enum fifo = RXFIFO0);
-    bool send(uint32_t id, const uint8_t *data, uint8_t len, bool isFD = true, bool brs = false, bool isExtended = false);
+    bool send(uint32_t id, const uint8_t *data, uint8_t len, bool isFD = true, bool brs = false, bool isExtended = false, bool isRTR = false);
     bool reset(void);
 
     void setSPISettings(SPISettings spiSettings);
@@ -129,7 +131,7 @@ public:
     // ~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*
     void attachInterruptPin(uint8_t mcuPin, void (*isr)(void));
 
-    void setPriorityCANIDList(uint16_t idList[], uint8_t listSize, bool intLine);
+    bool setPriorityCANIDList(const uint16_t *idList, uint8_t listSize, bool intLine);
     
     void setGPO2Interrupt(void);
     void setGPIO1Interrupt(void);
@@ -248,6 +250,7 @@ private:
     bool _verifyConfigWrites = true;
     bool _rx0Overwrite = true;
     bool _rx1Overwrite = false;
+    bool _txQueueMode = false;
     uint32_t _mcanCache[9] = {0};
 
     // Internal state variables that store the configuration before begin() is called
@@ -262,6 +265,7 @@ private:
     // Internal helper to load default TI settings
     void loadDefaultSettings(void);
     uint32_t readCachedReg(CacheIndex idx, uint16_t regAddr);
+    bool isRxFIFOAllocated(TCAN4x5x_MCAN_FIFO_Enum fifo);
 
     //------------------------------------------------------------------------
     //							Write Functions

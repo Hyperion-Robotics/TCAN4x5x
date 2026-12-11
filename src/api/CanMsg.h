@@ -18,6 +18,7 @@ class CanMsg : public Printable {
 public:
     static uint8_t  constexpr MAX_DATA_LENGTH = 8;
     static uint32_t constexpr CAN_EFF_FLAG    = 0x80000000U;
+    static uint32_t constexpr CAN_RTR_FLAG    = 0x40000000U;
     static uint32_t constexpr CAN_SFF_MASK    = 0x000007FFU;
     static uint32_t constexpr CAN_EFF_MASK    = 0x1FFFFFFFU;
 
@@ -74,6 +75,7 @@ public:
     uint32_t getExtendedId() const { return (id & CAN_EFF_MASK); }
     bool isStandardId() const      { return ((id & CAN_EFF_FLAG) == 0); }
     bool isExtendedId() const      { return ((id & CAN_EFF_FLAG) == CAN_EFF_FLAG); }
+    bool isRtr() const             { return ((id & CAN_RTR_FLAG) == CAN_RTR_FLAG); }
 
     uint32_t id;
     uint8_t  data_length;
@@ -88,10 +90,15 @@ inline uint32_t CanExtendedId(uint32_t const id) {
     return (CanMsg::CAN_EFF_FLAG | (id & CanMsg::CAN_EFF_MASK));
 }
 
+inline uint32_t CanRtrId(uint32_t const id) {
+    return (CanMsg::CAN_RTR_FLAG | id);
+}
+
 } // namespace arduino
 
 using arduino::CanMsg;
 using arduino::CanStandardId;
 using arduino::CanExtendedId;
+using arduino::CanRtrId;
 
 #endif /* ARDUINOCORE_API_CAN_MSG_H_ */
