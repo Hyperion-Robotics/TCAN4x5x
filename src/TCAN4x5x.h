@@ -50,10 +50,10 @@
     #elif __has_include(<HardwareCAN.h>)
         #include <HardwareCAN.h>
     #else
-        #include "compat/HardwareCAN.h"
+        #include "api/HardwareCAN.h"
     #endif
 #else
-    #include "compat/HardwareCAN.h"
+    #include "api/HardwareCAN.h"
 #endif
 
 #include "TCAN4x5x_Reg.h"
