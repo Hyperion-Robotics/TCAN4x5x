@@ -1143,8 +1143,4 @@ struct TCAN_RX_Packet {
     uint8_t data[64];               // The raw data payload
 };
 
-typedef void (*TCAN_Receive_Callback)(TCAN4x5x_MCAN_RX_Header *header, uint8_t *dataPayload);
-typedef void (*TCAN_Fault_Callback)(TCAN4x5x_Device_Interrupts *dev_ir);
-
-
 #endif /* TCAN4X5X_DATA_STRUCTS_H_ */

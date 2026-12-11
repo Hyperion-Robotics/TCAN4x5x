@@ -44,44 +44,26 @@
 #include <SPI.h>
 #include <stdint.h>
 
+#if defined(__has_include)
+    #if __has_include(<api/HardwareCAN.h>)
+        #include <api/HardwareCAN.h>
+    #elif __has_include(<HardwareCAN.h>)
+        #include <HardwareCAN.h>
+    #else
+        #include "compat/HardwareCAN.h"
+    #endif
+#else
+    #include "compat/HardwareCAN.h"
+#endif
+
 #include "TCAN4x5x_Reg.h"
 #include "TCAN4x5x_Data_Structs.h"
 
-#define TCAN4x5x_VERSION "1.0.0"
-
-#define INT_0 false
-#define INT_1 true
+#define TCAN4x5x_VERSION "1.2.0"
 
 // Safe cross-platform fallback for ESP32's IRAM_ATTR
 #ifndef IRAM_ATTR
 #define IRAM_ATTR
-#endif
-
-//! If TCAN4x5x_MCAN_CACHE_CONFIGURATION is defined, then the read and write to MRAM functions will cache certain values to reduce the number of SPI reads necessary to send or receive a packet
-#define TCAN4x5x_MCAN_CACHE_CONFIGURATION
-
-//! If TCAN4x5x_MCAN_VERIFY_CONFIGURATION_WRITES is defined, then each MCAN configuration write will be read and verified for correctness
-#define TCAN4x5x_MCAN_VERIFY_CONFIGURATION_WRITES
-
-//! If TCAN4x5x_DEVICE_VERIFY_CONFIGURATION_WRITES is defined, then each device configuration write will be read and verified for correctness
-#define TCAN4x5x_DEVICE_VERIFY_CONFIGURATION_WRITES
-
-// Recreates the TI hardware register macros for Arduino
-#define HWREG8(x)  (*((volatile uint8_t *)(x)))
-#define HWREG16(x) (*((volatile uint16_t *)(x)))
-#define HWREG32(x) (*((volatile uint32_t *)(x)))
-
-// Defines for caching the configuration values to save on reads and writes
-#ifdef TCAN4x5x_MCAN_CACHE_CONFIGURATION
-#define TCAN4x5x_MCAN_CACHE_SIDFC           0
-#define TCAN4x5x_MCAN_CACHE_XIDFC           1
-#define TCAN4x5x_MCAN_CACHE_RXF0C           2
-#define TCAN4x5x_MCAN_CACHE_RXF1C           3
-#define TCAN4x5x_MCAN_CACHE_RXBC            4
-#define TCAN4x5x_MCAN_CACHE_TXEFC           5
-#define TCAN4x5x_MCAN_CACHE_TXBC            6
-#define TCAN4x5x_MCAN_CACHE_RXESC           7
-#define TCAN4x5x_MCAN_CACHE_TXESC           8
 #endif
 
 //------------------------------------------------------------------------
@@ -104,23 +86,39 @@ typedef enum { TCAN4x5x_DEVICE_TEST_MODE_NORMAL, TCAN4x5x_DEVICE_TEST_MODE_PHY, 
 typedef enum { TCAN4x5x_DEVICE_MODE_NORMAL, TCAN4x5x_DEVICE_MODE_STANDBY, TCAN4x5x_DEVICE_MODE_SLEEP } TCAN4x5x_Device_Mode_Enum;
 
 
-class TCAN4x5x {
+class TCAN4x5x : public arduino::HardwareCAN {
 public:
     // ~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*
     //                            Constructors & SPI Setup
     // ~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*
     TCAN4x5x(uint8_t csPin);
     TCAN4x5x(uint8_t csPin, uint8_t MISO_Pin, uint8_t MOSI_Pin, uint8_t SCK_Pin);
-    ~TCAN4x5x();
+    ~TCAN4x5x() override;
 
-    // Pre-begin() Configuration Methods
+    // Pre-begin() & Runtime Configuration Methods
     void setNominalBitRate(uint16_t prescaler, uint8_t tqBefore, uint8_t tqAfter);
     void setDataBitRate(uint16_t prescaler, uint8_t tqBefore, uint8_t tqAfter);
     void setMRAMConfig(TCAN4x5x_MRAM_Config *config);
     void setDeviceConfig(TCAN4x5x_DEV_CONFIG *config);
     void setGlobalFilterConfig(TCAN4x5x_MCAN_Global_Filter_Configuration *config);
+    void setConfigCaching(bool enable);
+    void setVerifyConfigWrites(bool enable);
+    void setSPI(SPIClass *spiPort);
+    void setResetPin(uint8_t rstPin);
+    bool setWhitelistMode(bool enable);
+    bool setRxFIFOOverwrite(TCAN4x5x_MCAN_FIFO_Enum fifo, bool overwrite);
 
-    void begin(SPIClass *spiPort, SPISettings spiSettings = SPI_DEFAULT_SETTINGS);
+    bool begin(SPIClass *spiPort = &SPI, SPISettings spiSettings = SPI_DEFAULT_SETTINGS);
+    bool begin(CanBitRate const can_bitrate) override;
+    void end() override;
+    int  write(arduino::CanMsg const &msg) override;
+    size_t available() override;
+    size_t available(TCAN4x5x_MCAN_FIFO_Enum fifo);
+    arduino::CanMsg read() override;
+    bool read(TCAN_RX_Packet &pkt, TCAN4x5x_MCAN_FIFO_Enum fifo = RXFIFO0);
+    bool send(uint32_t id, const uint8_t *data, uint8_t len, bool isFD = true, bool brs = false, bool isExtended = false);
+    bool reset(void);
+
     void setSPISettings(SPISettings spiSettings);
     void resetSPISettings(void);
     void setCS(uint8_t csPin);
@@ -154,6 +152,8 @@ public:
     bool MCAN_ConfigureNominalTiming_Raw(TCAN4x5x_MCAN_Nominal_Timing_Raw *nomTiming);
     bool MCAN_ConfigureGlobalFilter(TCAN4x5x_MCAN_Global_Filter_Configuration *gfc);
     bool MCAN_AddBlacklistID(uint16_t id, uint8_t filterIndex);
+    bool MCAN_AddWhitelistID(uint16_t id, uint8_t filterIndex, TCAN4x5x_MCAN_FIFO_Enum fifo = RXFIFO0);
+    bool MCAN_SetWhitelist(const uint16_t *idList, size_t listSize, uint8_t startSlot = 0, TCAN4x5x_MCAN_FIFO_Enum fifo = RXFIFO0);
     bool MCAN_RoutePriorityID(uint16_t id, uint8_t filterIndex);
 
     void MCAN_ReadCCCRRegister(TCAN4x5x_MCAN_CCCR_Config *cccrConfig);
@@ -172,20 +172,28 @@ public:
     void MCAN_ConfigureInterruptEnable(TCAN4x5x_MCAN_Interrupt_Enable *ie);
     
     bool MCAN_TransmitBufferContents(uint8_t bufIndex);
+    bool MCAN_TransmitFIFO(TCAN4x5x_MCAN_TX_Header *header, const uint8_t dataPayload[]);
     bool MCAN_WriteSIDFilter(uint8_t filterIndex, TCAN4x5x_MCAN_SID_Filter *filter);
     bool MCAN_ReadSIDFilter(uint8_t filterIndex, TCAN4x5x_MCAN_SID_Filter *filter);
-    bool MCAN_WriteXIDFilter(uint8_t fifoIndex, TCAN4x5x_MCAN_XID_Filter *filter);
+    bool MCAN_WriteXIDFilter(uint8_t filterIndex, TCAN4x5x_MCAN_XID_Filter *filter);
     bool MCAN_ReadXIDFilter(uint8_t filterIndex, TCAN4x5x_MCAN_XID_Filter *filter);
 
-    
     uint8_t MCAN_ReadNextFIFO(TCAN4x5x_MCAN_FIFO_Enum FIFODefine, TCAN4x5x_MCAN_RX_Header *header, uint8_t dataPayload[]);
     uint8_t MCAN_ReadRXBuffer(uint8_t bufIndex, TCAN4x5x_MCAN_RX_Header *header, uint8_t dataPayload[]);
     uint8_t MCAN_DLCtoBytes(uint8_t inputDLC);
+    uint8_t MCAN_BytesToDLC(uint8_t numBytes);
     uint8_t MCAN_TXRXESC_DataByteValue(uint8_t inputESCValue);
-    uint32_t MCAN_WriteTXBuffer(uint8_t bufIndex, TCAN4x5x_MCAN_TX_Header *header, uint8_t dataPayload[]);
+    uint32_t MCAN_WriteTXBuffer(uint8_t bufIndex, TCAN4x5x_MCAN_TX_Header *header, const uint8_t dataPayload[]);
 
+    // Bus Diagnostics & Bus-Off Recovery
+    uint8_t getTxErrorCount(void);
+    uint8_t getRxErrorCount(void);
+    bool isBusOff(void);
+    bool isErrorPassive(void);
+    bool isErrorWarning(void);
+    bool recoverFromBusOff(void);
 
-// ~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*
+    // ~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*
     //                            Non-MCAN Device Functions
     // ~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*
     void Device_ReadConfig(TCAN4x5x_DEV_CONFIG *devCfg);
@@ -212,14 +220,35 @@ public:
 
 
 private:
+    enum CacheIndex {
+        CACHE_SIDFC = 0,
+        CACHE_XIDFC = 1,
+        CACHE_RXF0C = 2,
+        CACHE_RXF1C = 3,
+        CACHE_RXBC  = 4,
+        CACHE_TXEFC = 5,
+        CACHE_TXBC  = 6,
+        CACHE_RXESC = 7,
+        CACHE_TXESC = 8
+    };
+
     uint8_t nCS = 0xFF;
     uint8_t MOSI = 0xFF;
     uint8_t MISO = 0xFF;
     uint8_t SCK = 0xFF;
+    uint8_t _rstPin = 0xFF;
 
-    SPISettings tcan_port_settings;
-    SPIClass* tcan_port;
+    SPISettings tcan_port_settings = SPI_DEFAULT_SETTINGS;
+    SPIClass* tcan_port = &SPI;
+    bool _spiInitialized = false;
 
+    // Runtime feature switches & per-instance MRAM register cache
+    bool _cacheConfig = true;
+    bool _cacheValid = false;
+    bool _verifyConfigWrites = true;
+    bool _rx0Overwrite = true;
+    bool _rx1Overwrite = false;
+    uint32_t _mcanCache[9] = {0};
 
     // Internal state variables that store the configuration before begin() is called
     TCAN4x5x_MCAN_Nominal_Timing_Simple _nomTiming = {0};
@@ -232,6 +261,7 @@ private:
     
     // Internal helper to load default TI settings
     void loadDefaultSettings(void);
+    uint32_t readCachedReg(CacheIndex idx, uint16_t regAddr);
 
     //------------------------------------------------------------------------
     //							Write Functions
