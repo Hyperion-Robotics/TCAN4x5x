@@ -519,6 +519,7 @@
 // Modes of Operation and Pin Configuration Registers (0x0800)
 // Generic masks
 #define REG_BITS_DEVICE_MODE_FORCED_SET_BITS        0x00000020
+#define REG_BITS_DEVICE_MODE_VERIFY_MASK            0xC0C82F02
 
 // Wake pin
 #define REG_BITS_DEVICE_MODE_WAKE_PIN_MASK			0xC0000000
@@ -672,6 +673,6 @@
 //Reserved											0x00000200
 #define REG_BITS_DEVICE_IE_CANDOM					0x00000100
 // Reserved											0x80-00
-#define REG_BITS_DEVICE_IE_MASK                     0x7F69D700 //! This mask is the bitwise-inverse of the 0x0830 IE register's reserved bits. A reserved bit is read as high always. This masks the reserved bits out.
+#define REG_BITS_DEVICE_IE_MASK                     0x0069C500
 
 #endif /* TCAN4X5X_REG_H_ */

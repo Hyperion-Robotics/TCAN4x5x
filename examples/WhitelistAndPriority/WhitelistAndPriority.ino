@@ -79,6 +79,11 @@ void setup() {
 void loop() {
     if (fifo1Flag) {
         fifo1Flag = false;
+
+        TCAN4x5x_MCAN_Interrupts clearFlags = {0};
+        clearFlags.RF1N = 1;
+        can.MCAN_ClearInterrupts(&clearFlags);
+
         TCAN_RX_Packet pkt;
         while (can.read(pkt, RXFIFO1)) {
             Serial.print("[PRIORITY FIFO1] ID: 0x");
@@ -90,6 +95,11 @@ void loop() {
 
     if (fifo0Flag) {
         fifo0Flag = false;
+
+        TCAN4x5x_MCAN_Interrupts clearFlags = {0};
+        clearFlags.RF0N = 1;
+        can.MCAN_ClearInterrupts(&clearFlags);
+
         TCAN_RX_Packet pkt;
         while (can.read(pkt, RXFIFO0)) {
             Serial.print("[WHITELIST FIFO0] ID: 0x");

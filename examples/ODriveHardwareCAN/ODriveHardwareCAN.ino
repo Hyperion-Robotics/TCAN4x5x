@@ -1,25 +1,24 @@
-/*
- * TCAN4x5x with ODriveArduino (arduino::HardwareCAN)
- *
- * Shows how TCAN4x5x implements arduino::HardwareCAN so unchanged ODriveArduino
- * code can run over Classic CAN with custom SPI pins or secondary SPI buses.
- */
-
 #include <SPI.h>
 #include <TCAN4x5x.h>
 #include <ODriveCAN.h>
+
+void onCanMessage(const CanMsg& msg);
 #include <ODriveHardwareCAN.hpp>
 
-// Example pins (adjust to match your board and SPI bus)
-const uint8_t CS_PIN   = 17;
-const uint8_t MISO_PIN = 16;
-const uint8_t MOSI_PIN = 19;
-const uint8_t SCK_PIN  = 18;
-const uint8_t ODRV_NODE_ID = 0;
+constexpr uint8_t CS_PIN      = 13;
+constexpr uint8_t RST_PIN     = 11;
+constexpr uint8_t ODRV_NODE_0 = 1;
 
-TCAN4x5x can(CS_PIN, MISO_PIN, MOSI_PIN, SCK_PIN);
-HardwareCAN& can_intf = can;
-ODriveCAN odrv0(wrap_can_intf(can_intf), ODRV_NODE_ID);
+TCAN4x5x can(CS_PIN);
+ODriveCAN odrv0(wrap_can_intf(can), ODRV_NODE_0);
+
+Heartbeat_msg_t lastHeartbeat;
+bool gotHeartbeat = false;
+
+void onHeartbeat(Heartbeat_msg_t& msg, void*) {
+    lastHeartbeat = msg;
+    gotHeartbeat = true;
+}
 
 void onCanMessage(const CanMsg& msg) {
     onReceive(msg, odrv0);
@@ -27,19 +26,43 @@ void onCanMessage(const CanMsg& msg) {
 
 void setup() {
     Serial.begin(115200);
-    while (!Serial) {}
+    while (!Serial) { delay(10); }
 
-    // If using a secondary SPI bus (e.g., SPI1 on RP2040/RP2350 or Teensy):
-    // can.setSPI(&SPI1);
+    can.setSPI(&SPI);
+    can.setResetPin(RST_PIN);
+    can.reset();
 
-    while (!can_intf.begin(CanBitRate::BR_250k)) {
-        Serial.println("CAN initialization failed. Retrying...");
+    TCAN4x5x_MRAM_Config mram = {0};
+    mram.SIDNumElements      = 1;
+    mram.XIDNumElements      = 1;
+    mram.Rx0NumElements      = 32;
+    mram.Rx0ElementSize      = MRAM_8_Byte_Data;
+    mram.TxBufferNumElements = 8;
+    mram.TxBufferElementSize = MRAM_8_Byte_Data;
+    can.setMRAMConfig(&mram);
+
+    can.setCANFDMode(false); // Classic CAN 2.0B for ODrive
+    while (!can.begin(CanBitRate::BR_250k)) {
+        Serial.println("TCAN4x5x init failed, retrying...");
         delay(500);
     }
 
-    Serial.println("ODrive HardwareCAN interface ready.");
+    odrv0.onStatus(onHeartbeat, nullptr);
+    Serial.println("Waiting for ODrive heartbeat...");
 }
 
 void loop() {
-    pumpEvents(can_intf);
+    if (can.isBusOff()) {
+        can.recoverFromBusOff();
+    }
+
+    pumpEvents(can);
+
+    if (gotHeartbeat) {
+        gotHeartbeat = false;
+        Serial.print("ODrive State=");
+        Serial.print(lastHeartbeat.Axis_State);
+        Serial.print(" Err=0x");
+        Serial.println(lastHeartbeat.Axis_Error, HEX);
+    }
 }

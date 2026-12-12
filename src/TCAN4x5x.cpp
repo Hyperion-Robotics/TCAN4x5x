@@ -331,6 +331,7 @@ bool TCAN4x5x::begin(SPIClass *spiPort, SPISettings spiSettings) {
 
     tcan_port = spiPort;
     tcan_port_settings = spiSettings;
+    _spiInitialized = false;
 
     // 1. Initialize CS Pin (and keep RST deasserted if assigned)
     pinMode(nCS, OUTPUT);
@@ -374,7 +375,6 @@ bool TCAN4x5x::begin(SPIClass *spiPort, SPISettings spiSettings) {
         tcan_port->begin();
     #endif
 
-    _spiInitialized = true;
 
     // 3. Verify SPI communication with the TCAN4x5x chip
     uint16_t version = Device_ReadDeviceVersion();
@@ -393,6 +393,11 @@ bool TCAN4x5x::begin(SPIClass *spiPort, SPISettings spiSettings) {
 
     // Clear all latched power-on/undervoltage interrupts
     Device_ClearInterruptsAll();
+
+    // Ensure Standby mode before touching MCAN registers (handles MCU soft-resets cleanly)
+    if (!Device_SetMode(TCAN4x5x_DEVICE_MODE_STANDBY)) {
+        return false;
+    }
 
     // Enter protected mode and apply the internal structs to the hardware registers
     if (!MCAN_EnableProtectedRegisters()) {
@@ -425,7 +430,9 @@ bool TCAN4x5x::begin(SPIClass *spiPort, SPISettings spiSettings) {
     }
     MCAN_ClearInterruptsAll();
 
-    return (Device_ReadMode() == TCAN4x5x_DEVICE_MODE_NORMAL);
+    bool ready = (Device_ReadMode() == TCAN4x5x_DEVICE_MODE_NORMAL);
+    _spiInitialized = ready;
+    return ready;
 }
 
 /**
@@ -892,30 +899,21 @@ bool TCAN4x5x::MCAN_EnableProtectedRegisters(void) {
     if ((firstRead & (REG_BITS_MCAN_CCCR_CCE | REG_BITS_MCAN_CCCR_INIT)) == (REG_BITS_MCAN_CCCR_CCE | REG_BITS_MCAN_CCCR_INIT))
         return true;
 
-    // Unset the CSA and CSR bits since those will be set if we're in standby mode. Writing a 1 to these bits will force a clock stop event and prevent the return to normal mode
     firstRead &= ~(REG_BITS_MCAN_CCCR_CSA | REG_BITS_MCAN_CCCR_CSR | REG_BITS_MCAN_CCCR_CCE | REG_BITS_MCAN_CCCR_INIT);
-    // Try up to 5 times to set the CCCR register, if not, then fail config, since we need these bits set to configure the device.
-    for (i = 5; i > 0; i--)
+    for (i = 20; i > 0; i--)
     {
         AHB_WRITE_32(REG_MCAN_CCCR, firstRead | REG_BITS_MCAN_CCCR_CCE | REG_BITS_MCAN_CCCR_INIT);
         readValue = AHB_READ_32(REG_MCAN_CCCR);
 
         if ((readValue & (REG_BITS_MCAN_CCCR_CCE | REG_BITS_MCAN_CCCR_INIT)) == (REG_BITS_MCAN_CCCR_CCE | REG_BITS_MCAN_CCCR_INIT))
             return true;
-        else if (i == 1)		// Ran out of tries, give up
+        else if (i == 1)
             return false;
+        delayMicroseconds(100);
     }
     return true;
 }
 
-
-/**
- * @brief Disable Protected MCAN Registers
- *
- * Attempts to disable CCCR.CCE and CCCR.INIT to disallow writes to protected registers
- *
- * @return @c true if successfully enabled, otherwise return @c false
- */
 bool TCAN4x5x::MCAN_DisableProtectedRegisters(void) {
     uint8_t i;
     uint32_t readValue;
@@ -924,9 +922,7 @@ bool TCAN4x5x::MCAN_DisableProtectedRegisters(void) {
     if ((readValue & REG_BITS_MCAN_CCCR_CCE) == 0)
         return true;
 
-    // Try up to 5 times to unset CCE and INIT. Only verify CCE == 0 because
-    // INIT remains 1 while the transceiver is in Standby (clock stop) mode.
-    for (i = 5; i > 0; i--)
+    for (i = 20; i > 0; i--)
     {
         AHB_WRITE_32(REG_MCAN_CCCR, (readValue & ~(REG_BITS_MCAN_CCCR_CSA | REG_BITS_MCAN_CCCR_CSR | REG_BITS_MCAN_CCCR_CCE | REG_BITS_MCAN_CCCR_INIT)));
         readValue = AHB_READ_32(REG_MCAN_CCCR);
@@ -935,6 +931,7 @@ bool TCAN4x5x::MCAN_DisableProtectedRegisters(void) {
             return true;
         else if (i == 1)
             return false;
+        delayMicroseconds(100);
     }
     return true;
 }
@@ -1573,8 +1570,8 @@ void TCAN4x5x::MRAM_Clear(void){
     uint16_t remainingWords = MRAM_SIZE / 4;
 
     while (remainingWords > 0) {
-        uint16_t chunk = (remainingWords >= 256) ? 256 : remainingWords;
-        uint8_t wordsField = (chunk == 256) ? 0 : (uint8_t)chunk; // 0 encodes 256 words in TCAN4x5x SPI burst protocol
+        uint16_t chunk = (remainingWords >= 128) ? 128 : remainingWords;
+        uint8_t wordsField = (uint8_t)chunk;
 
         AHB_WRITE_BURST_START(curAddr, wordsField);
         for (uint16_t i = 0; i < chunk; i++) {
@@ -2263,7 +2260,8 @@ void TCAN4x5x::MCAN_ReadInterruptEnable(TCAN4x5x_MCAN_Interrupt_Enable *ie){
  */
 void TCAN4x5x::MCAN_ConfigureInterruptEnable(TCAN4x5x_MCAN_Interrupt_Enable *ie){
     AHB_WRITE_32(REG_MCAN_IE, ie->word);
-    AHB_WRITE_32(REG_MCAN_ILE, REG_BITS_MCAN_ILE_EINT0);		// This is necessary to enable the MCAN Int mux to the output nINT pin
+    uint32_t ile = AHB_READ_32(REG_MCAN_ILE);
+    AHB_WRITE_32(REG_MCAN_ILE, ile | REG_BITS_MCAN_ILE_EINT0);
 }
 
 
@@ -2421,21 +2419,19 @@ uint16_t TCAN4x5x::Device_ReadDeviceVersion(void){
  * @return @c true if configuration successfully done, @c false if not
  */
 bool TCAN4x5x::Device_Configure(TCAN4x5x_DEV_CONFIG *devCfg){
-    // First we must read the register
+    // First read the register so reserved and silicon-specific bits are preserved
     uint32_t readDevice = AHB_READ_32(REG_DEV_MODES_AND_PINS);
 
-    // Then mask the bits that will be set by the struct
+    // Mask only the writable configuration bits managed by TCAN4x5x_DEV_CONFIG
     readDevice &= ~(REG_BITS_DEVICE_MODE_SWE_MASK  | REG_BITS_DEVICE_MODE_DEVICE_RESET    | REG_BITS_DEVICE_MODE_WDT_MASK        |
             REG_BITS_DEVICE_MODE_NWKRQ_CONFIG_MASK | REG_BITS_DEVICE_MODE_INH_MASK        | REG_BITS_DEVICE_MODE_GPO1_FUNC_MASK  |
             REG_BITS_DEVICE_MODE_FAIL_SAFE_MASK    | REG_BITS_DEVICE_MODE_GPO1_MODE_MASK  | REG_BITS_DEVICE_MODE_WDT_ACTION_MASK |
             REG_BITS_DEVICE_MODE_WDT_RESET_BIT     | REG_BITS_DEVICE_MODE_NWKRQ_VOLT_MASK | REG_BITS_DEVICE_MODE_TESTMODE_ENMASK |
             REG_BITS_DEVICE_MODE_GPO2_MASK         | REG_BITS_DEVICE_MODE_WD_CLK_MASK     | REG_BITS_DEVICE_MODE_WAKE_PIN_MASK);
 
-    // Copy to a temporary location in memory, so we don't modify the incoming struct
     TCAN4x5x_DEV_CONFIG tempCfg;
     tempCfg.word = devCfg->word;
 
-    // Clear the reserved flags.
     tempCfg.RESERVED0 = 0;
     tempCfg.RESERVED1 = 0;
     tempCfg.RESERVED2 = 0;
@@ -2443,16 +2439,13 @@ bool TCAN4x5x::Device_Configure(TCAN4x5x_DEV_CONFIG *devCfg){
     tempCfg.RESERVED4 = 0;
     tempCfg.RESERVED5 = 0;
 
-
-    // Set the bits according to the incoming struct
-    readDevice |= (REG_BITS_DEVICE_MODE_FORCED_SET_BITS | tempCfg.word);
+    readDevice |= tempCfg.word;
 
     AHB_WRITE_32(REG_DEV_MODES_AND_PINS, readDevice);
 
     if (_verifyConfigWrites) {
-        // Check to see if the write was successful.
-        uint32_t readValue = AHB_READ_32(REG_DEV_MODES_AND_PINS);       // Read value
-        if (readValue != readDevice)
+        uint32_t readValue = AHB_READ_32(REG_DEV_MODES_AND_PINS);
+        if ((readValue & REG_BITS_DEVICE_MODE_VERIFY_MASK) != (readDevice & REG_BITS_DEVICE_MODE_VERIFY_MASK))
             return false;
     }
     return true;
@@ -2646,8 +2639,8 @@ bool TCAN4x5x::Device_EnableTestMode(TCAN4x5x_Device_Test_Mode_Enum modeDefine){
     AHB_WRITE_32(REG_DEV_MODES_AND_PINS, readWriteValue);				// Write the updated values
 
     if (_verifyConfigWrites) {
-        // Check to see if the write was successful.
-        if (AHB_READ_32(REG_DEV_MODES_AND_PINS) != readWriteValue)
+        const uint32_t mask = REG_BITS_DEVICE_MODE_TESTMODE_MASK | REG_BITS_DEVICE_MODE_TESTMODE_ENMASK;
+        if ((AHB_READ_32(REG_DEV_MODES_AND_PINS) & mask) != (readWriteValue & mask))
             return false;
     }
     return true;
@@ -2730,8 +2723,8 @@ bool TCAN4x5x::WDT_Configure(TCAN4x5x_WDT_Timer_Enum WDTtimeout){
     AHB_WRITE_32(REG_DEV_MODES_AND_PINS, readWriteValue);				// Write the updated values
 
     if (_verifyConfigWrites) {
-        // Check to see if the write was successful.
-        if (AHB_READ_32(REG_DEV_MODES_AND_PINS) != readWriteValue)
+        if ((AHB_READ_32(REG_DEV_MODES_AND_PINS) & REG_BITS_DEVICE_MODE_WD_TIMER_MASK) !=
+            (readWriteValue & REG_BITS_DEVICE_MODE_WD_TIMER_MASK))
             return false;
     }
     return true;
@@ -2777,7 +2770,7 @@ bool TCAN4x5x::WDT_Enable(void){
 
     if (_verifyConfigWrites) {
         // Check to see if the write was successful.
-        if (AHB_READ_32(REG_DEV_MODES_AND_PINS) != readWriteValue)
+        if ((AHB_READ_32(REG_DEV_MODES_AND_PINS) & REG_BITS_DEVICE_MODE_WDT_MASK) != REG_BITS_DEVICE_MODE_WDT_EN)
             return false;
     }
 
@@ -2797,7 +2790,7 @@ bool TCAN4x5x::WDT_Disable(void){
 
     if (_verifyConfigWrites) {
         // Check to see if the write was successful.
-        if (AHB_READ_32(REG_DEV_MODES_AND_PINS) != writeValue)
+        if ((AHB_READ_32(REG_DEV_MODES_AND_PINS) & REG_BITS_DEVICE_MODE_WDT_MASK) != REG_BITS_DEVICE_MODE_WDT_DIS)
             return false;
     }
     return true;

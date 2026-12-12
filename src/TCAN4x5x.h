@@ -59,7 +59,7 @@
 #include "TCAN4x5x_Reg.h"
 #include "TCAN4x5x_Data_Structs.h"
 
-#define TCAN4x5x_VERSION "1.2.1"
+#define TCAN4x5x_VERSION "1.2.2"
 
 // Safe cross-platform fallback for ESP32's IRAM_ATTR
 #ifndef IRAM_ATTR

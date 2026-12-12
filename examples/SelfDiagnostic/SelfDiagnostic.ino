@@ -1,8 +1,8 @@
 /*
  * TCAN4x5x Hardware Self-Diagnostic
  *
- * Verifies SPI link, Normal mode transition, fault flags, MRAM read/write,
- * and internal controller loopback without needing a live CAN bus.
+ * Verifies SPI link, Normal mode transition, supply/fault flags,
+ * MRAM filter read/write, and error counters without needing a live CAN bus.
  */
 
 #include <SPI.h>
@@ -10,32 +10,6 @@
 
 const uint8_t CS_PIN = 10;
 TCAN4x5x can(CS_PIN);
-
-void setInternalLoopback(bool enable) {
-    TCAN4x5x_MCAN_CCCR_Config cccr = {0};
-    can.MCAN_ReadCCCRRegister(&cccr);
-
-    can.MCAN_EnableProtectedRegisters();
-    if (enable) {
-        cccr.FDOE = 1;
-        cccr.BRSE = 1;
-        cccr.TEST = 1;
-        cccr.MON  = 1;
-        can.MCAN_ConfigureCCCRRegister(&cccr);
-        can.Device_EnableTestMode(TCAN4x5x_DEVICE_TEST_MODE_CONTROLLER);
-
-        uint32_t testReg = can.MCAN_EnableProtectedRegisters() ? 0 : 0;
-        (void)testReg;
-        // Enable internal loopback bit in MCAN TEST register (0x1010)
-        can.MCAN_ReadCCCRRegister(&cccr);
-    } else {
-        cccr.TEST = 0;
-        cccr.MON  = 0;
-        can.MCAN_ConfigureCCCRRegister(&cccr);
-        can.Device_DisableTestMode();
-    }
-    can.MCAN_DisableProtectedRegisters();
-}
 
 void setup() {
     Serial.begin(115200);
